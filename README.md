@@ -32,9 +32,11 @@ One markdown snapshot per day in [`daily/`](daily/), plus a machine-readable row
 ```
 daily/YYYY-MM-DD.md      Human-readable daily report
 data/history.csv         One row per day, stable schema (see header)
+data/du-baseline.csv     One row per day, size of the 13 trees that could explain disk growth
 scripts/collect.sh       Collects anonymous metrics as KEY=VALUE lines (no sudo needed)
 scripts/collect_charging.py
                          Derives charging behaviour from the last N hours of the power log
+scripts/du_baseline.py   Records those 13 tree sizes (read-only, no sudo)
 scripts/append_csv.py    Pipes collect.sh (and optionally collect_charging.py) into history.csv
 scripts/show_names.py    LOCAL-ONLY unredacted view — never used by the daily run
 ```
@@ -133,6 +135,36 @@ honest record of "not measured" rather than a fabricated zero.
 `--since`/`--until` the script covers the trailing 24 hours at run time, so it can differ from
 the report interval by a few minutes; pass both flags to make the arithmetic exact.
 
+### A held charge leaves the charging columns *empty*, not zero
+
+All three signals the collector matches — `Battery capacity change posted`, `Settings change for
+power source`, `Charging Completed` — are **events**, and a pack sitting full on the adapter
+generates none of them. 2026-11-29 was the first day in this log with the pack at 100 % from the
+first minute to the last: **0** capacity records, **0** transitions, **0** charge posts across
+24.6 h, against a `powerd` dump of 15 807 lines with 245–1 003 lines in every single hour. The
+query was fine; there was nothing to find.
+
+Until 2026-11-29 the collector turned that into `collect_charging: no battery samples in window`
+and exited 1, leaving `topoff_pct`, `batt_floor_pct`, `charge_rate_max`, `time_ac_h`,
+`time_batt_h` and `charger_bounces` blank with no explanation. A blank cell and a failed query
+were indistinguishable. It now continues when **any** signal exists (curve, transitions, or a live
+`pmset -g batt`), and:
+
+- takes the initial source from `pmset -g batt` only when there is neither a sample nor a
+  transition — the one case where "now" is legitimately also "then";
+- **omits** `TOPOFF_PCT` / `BATT_FLOOR_PCT` / `CHARGE_RATE_MAX` when there is no curve, so the CSV
+  gets a blank (honest: not measured) rather than a `0` (false: measured as nothing);
+- emits `CURVE_SAMPLES` — a key, not a column — so the next reader can see whether a row's
+  charging block rests on a curve at all. `append_csv.py` ignores unmapped keys.
+
+Read the three-blank row as "the pack never moved", and check `CURVE_SAMPLES` in the same run's
+stdout before assuming the collector failed.
+
+> ⚠️ **A past window is not reproducible.** Re-running the 11-27 window after this patch moved
+> `ac_plugs` 3 → 4, `batt_floor_pct` 36 → 35 and `time_batt_h` 18.2 → 18.3, because that window
+> has 146 capacity samples and never enters the new branch — the `powerd` store had simply been
+> rebuilt since. Quote historical figures **from the CSV**, never from a fresh query.
+
 ### `disk_free_gb` is not the complement of `disk_used_gb`
 
 `disk_used_gb` is measured on `/System/Volumes/Data` (`df -k /System/Volumes/Data`), while
@@ -171,6 +203,24 @@ repo. The CSV's single `disk_used_gb` column cannot attribute a delta, so the ho
 "grew, cause unknown" rather than a guess. Re-record `du -sx -m` for the three largest trees
 periodically if the number starts moving daily.
 
+**It then moved daily: +1.40 GB on 11-28 and +3.78 GB on 11-29** (289.22 → 293.00 GiB used,
+134.53 → 129.75 GiB free). The second day's suspects were all measured and all came back empty —
+`~/Downloads` 13.0 GiB with two files touched totalling 3 MB, `~/Library/Containers` 28.4 GiB with
+its largest child untouched since 10-11, `/Users/Shared` 44.7 GiB untouched since 07-10 — and the
+1 GB the swap pool did grow sits on `/System/Volumes/VM`, which the Data volume does not count. A
+prose checklist re-measured from scratch every day cannot answer this, because there is nothing to
+subtract from. So 2026-11-29 added the baseline instead of another paragraph:
+`scripts/du_baseline.py` writes one row per run to `data/du-baseline.csv` over a **fixed** list of
+13 paths (home, Library and its four largest children, Downloads, Documents, `/Applications`,
+`/Library`, `/private/var/folders`, `/var/db/diagnostics`, `/var/vm`, the swap volume).
+
+> ⚠️ **`du`'s exit code is not its answer.** `du` returns **1** whenever any descendant is
+> unreadable, which on macOS is every TCC-protected directory (`Photos Library.photoslibrary`,
+> `CallHistoryTransactions`, `/System/Volumes/Update/Hardware`) — and it still prints a correct
+> total for everything it could read. The first version of `du_baseline.py` treated exit 1 as
+> failure and wrote eight blanks. Judge success by **stdout**, and treat the result as a small
+> **consistent** undercount: fine for day-over-day deltas, wrong if quoted as an exact size.
+
 ### `charge_rate_max` needs a *rise*, not a plug event
 
 `collect_charging.py` scores a ramp **inside an AC segment**, measured from the charge level in
@@ -203,6 +253,12 @@ starting charge, reap activity, load) tracks the spread — 11-24 charged at 21.
 read (see [Privacy](#privacy)), so a lower-rated brick or a hub in the path is invisible here.
 Treat the column as a **range, not a value**, and do not derive a charging-time estimate from a
 single day.
+
+**A third state joined on 2026-11-29: blank.** With no capacity record in the window there is no
+start level and no peak, so the honest cell is empty — "not measured" — and the collector leaves it
+empty instead of writing `0.0`, which would assert that a pack on AC at 100 % failed to gain a
+point. Blank and `0.0` are now different claims: `0.0` = measured, no net rise; blank = nothing to
+measure. Today is the first row in the CSV where this column is blank rather than a number.
 
 
 ### `ac_plugs = 0` is ambiguous — read `time_ac_h` with it
@@ -377,6 +433,7 @@ pool follows the **working set**, in both directions, on a scale of minutes:
 | 11-26 | 3 072 → 4 096 | `swapfile3` born | inside an eviction |
 | **11-27** | **4 096 → 2 048** | **both extra files deleted** | **10 min after a reap burst** |
 | **11-28** | **2 048 → 2 048** | **no change** | pool held a second day; no ~13:00 growth |
+| **11-29** | **2 048 → 3 072** | **`swapfile2` born 18:53** | **between two 30-min reap episodes** |
 
 **But a reap does not imply a release.** On 2026-11-28 the machine ran the same 100-kill episode
 (18:22:27 → 18:24:06) and the pool **did not move** — `/System/Volumes/VM` kept its 11-27 21:46
@@ -385,7 +442,14 @@ reaper is *sometimes* the visible half of a refit (11-27) and sometimes an event
 consequence at all (11-28). The 100-kills-in-100-seconds shape is now two for two and looks like a
 **cap plus a 1-second pacer**; what fires it is still unknown.
 
-A third direction is worth naming, because it looks like the two above but is not:
+The 11-29 growth is the first one that happened **inside sustained pressure** rather than at a
+power event: `swapfile2` was born at 18:53, between the 18:39:11 and 19:47:33 reap episodes, while
+the sampler watched swap climb **1 172 → 1 790 MB** across the same minutes. Nothing was plugged
+(all day), nothing rebooted (boot epoch unchanged), and the machine had been awake for hours. That
+is the third confirmation of "the kernel adds a file when it needs the room", and the cleanest one
+yet, because the only variable that moved was the working set.
+
+A fourth direction is worth naming, because it looks like the two above but is not:
 
 - **Evicted.** `swapouts` rises by roughly the amount `used` rises, and the compressor falls.
   On 2026-11-25 the machine wrote **85 660 pages (1.31 GiB)** to disk between 13:00 and 13:15
@@ -484,6 +548,24 @@ So `JETSAM_24H` is a count of **survivors**, not of events, and on a day with tw
 is close to meaningless. The kernel line is the durable record: it lives in the unified log, needs
 no directory to exist, and carries the available-pages figure the `.ips` was wanted for. Read the
 zero as "no report survived" and quote the kernel count alongside it.
+
+**Then the 100-cap became a schedule.** 2026-11-29 recorded **1 734** idle reaps in **20 episodes**
+between 10:01:38 and 19:48:56, fourteen of them delivering 99–100 kills in 99–100 seconds — one
+kill per second, stopping dead at the cap, never spilling into a 101st. Six episodes started
+exactly **30 minutes** apart (14:17:51, 14:47:51, 15:18:46, 15:48:46, 16:18:46, 17:21:24), and the
+1 734 kills over 9.79 awake hours work out to **177/h**, fifteen times the 11-25 rate. That is not
+a reap, it is a timer. Three candidate explanations died on the same day's evidence:
+
+| Candidate | Refutation |
+|---|---|
+| Memory scarcity | the one `per-process-limit` line reports **449 393 pages (6.86 GiB) available**; every episode fired with GiB free |
+| A plug event | **0** power transitions in 24.6 h — there was no charger activity to follow |
+| A sleep boundary | all 20 are inside awake stretches, but the 2 h 8 m awake stretch from 21:34 to 23:42 produced **none** |
+
+Awake is necessary and not sufficient. What survives is a periodic pressure timer that runs while
+the machine is up, and why it started at 10:01 — twelve minutes before swap began climbing — is
+not answerable from this log. 1 729 of the 1 731 parseable PIDs were distinct, so the population
+really does regenerate between episodes rather than the same processes being retried.
 
 ### Check log retention before quoting a window
 
