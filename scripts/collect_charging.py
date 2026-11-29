@@ -76,13 +76,31 @@ def parse(text: str):
     return curve, transitions, completed
 
 
-def summarise(curve, transitions, completed, start=None, end=None):
-    if not curve:
+def current_source() -> str:
+    """AC or Battery, from `pmset -g batt`. Never contains a charger name or serial."""
+    out = subprocess.run(["pmset", "-g", "batt"], capture_output=True, text=True).stdout
+    return "AC" if "AC Power" in out else "Battery"
+
+
+def summarise(curve, transitions, completed, start=None, end=None, cur_hint=None,
+              default_hours=24):
+    # A battery that is *held* (limit reached, or full and no longer charging) posts no
+    # capacity records at all, and a day with no plug events posts no transitions - so on
+    # 2026-11-29 an all-AC day at 100 % produced a completely empty dump. Bailing out here
+    # made that indistinguishable from a failed query: the charging columns silently went
+    # blank. Time-on-source is still knowable in that state (nothing changed all window),
+    # so keep going as long as *some* signal exists. The curve-derived keys are then
+    # omitted rather than invented.
+    if not curve and not transitions and not cur_hint:
         return {}
 
     # Default to the span the samples actually cover, with a small lead-in so a source
-    # change just before the first sample is still counted.
-    start = start or curve[0][0] - timedelta(minutes=5)
+    # change just before the first sample is still counted. With neither samples nor
+    # transitions there is nothing to anchor on, so fall back to the requested window.
+    if start is None:
+        anchor = curve[0][0] if curve else (transitions[0][0] if transitions else None)
+        start = (anchor - timedelta(minutes=5) if anchor
+                 else (end or datetime.now()) - timedelta(hours=default_hours))
     end = end or datetime.now()
 
     # Time on AC vs battery. Assume the source in force at the first sample held
@@ -101,10 +119,13 @@ def summarise(curve, transitions, completed, start=None, end=None):
     # transition to X implies the machine was not on X before it, so when no
     # capacity record predates the first transition, invert that transition.
     first_t = transitions[0] if transitions else None
-    if first_t is not None and curve[0][0] >= first_t[0]:
+    if first_t is not None and (not curve or curve[0][0] >= first_t[0]):
         cur_src = "Battery" if norm(first_t[1]) == "AC" else "AC"
-    else:
+    elif curve:
         cur_src = norm(curve[0][2])
+    else:
+        # No transition and no sample: the source never changed, so "now" is also "then".
+        cur_src = norm(cur_hint)
 
     segments, cur_t = [], start
     for t, src in transitions:
@@ -148,16 +169,21 @@ def summarise(curve, transitions, completed, start=None, end=None):
     )
 
     caps = [c for _, c, _ in curve]
-    return {
+    values = {
         "AC_PLUGS": sum(1 for _, s in transitions if s == "AC"),
         "CHARGE_SESSIONS": len(completed),
-        "TOPOFF_PCT": max(caps),
-        "BATT_FLOOR_PCT": min(caps),
-        "CHARGE_RATE_MAX": f"{rate_max:.1f}",
         "TIME_AC_H": f"{ac_h:.1f}",
         "TIME_BATT_H": f"{batt_h:.1f}",
         "CHARGER_BOUNCES": bounces,
+        "CURVE_SAMPLES": len(curve),
     }
+    # Only the keys that need a capacity reading. Omitted (not zeroed) when the pack never
+    # changed percentage, so history.csv keeps the cell blank instead of claiming "0 %".
+    if caps:
+        values["TOPOFF_PCT"] = max(caps)
+        values["BATT_FLOOR_PCT"] = min(caps)
+        values["CHARGE_RATE_MAX"] = f"{rate_max:.1f}"
+    return values
 
 
 def main() -> int:
@@ -175,9 +201,14 @@ def main() -> int:
     text = (open(args.from_file, errors="replace").read() if args.from_file
             else read_log(args.hours, args.since, args.until))
     curve, transitions, completed = parse(text)
-    values = summarise(curve, transitions, completed, since, until)
+    # A dump replayed from disk says nothing about the machine's state today, so the
+    # current-source hint is only taken live.
+    hint = None if args.from_file else current_source()
+    values = summarise(curve, transitions, completed, since, until, hint,
+                       default_hours=args.hours)
     if not values:
-        print("collect_charging: no battery samples in window", file=sys.stderr)
+        print("collect_charging: no battery samples and no source transitions in window",
+              file=sys.stderr)
         return 1
     for k, v in values.items():
         print(f"{k}={v}")
