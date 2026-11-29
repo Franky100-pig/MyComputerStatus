@@ -221,6 +221,22 @@ subtract from. So 2026-11-29 added the baseline instead of another paragraph:
 > failure and wrote eight blanks. Judge success by **stdout**, and treat the result as a small
 > **consistent** undercount: fine for day-over-day deltas, wrong if quoted as an exact size.
 
+> ⚠️ **mtime is not creation time.** Asking "what was written today" with `find -newermt` misses
+> every file that arrived inside an archive, because extraction preserves the timestamp stored in
+> the `.zip`/`.tar`. On 2026-11-29 that sweep found **16.6 MiB** in the game directory and **no file
+> above 200 MiB** anywhere on the Data volume, while the same question asked by **birth time**
+> (`st_birthtime`, `stat -f %SB`) returned **3.07 GiB in 37 264 files**. Use birth time for "what
+> appeared", mtime for "what was touched", and say which one produced the number.
+
+The 3.07 GiB answer is worth keeping, because it is the shape of this column's growth on any working
+day rather than an anomaly: **974 MiB** of it was a Python package cache rebuilt that afternoon
+(three throwaway environments, wheels stored twice — once unpacked, once hardlinked), 480 MiB
+application containers, 436 MiB system and browser caches, 620 MiB of WorkBuddy session backups,
+logs and app state. Where a user suspects a game install instead: the game tree was **1 027 MiB and
+two months old**, its `mods/` directory held eight jars totalling **21 MiB**, and **11.3 MiB** of
+that was new in the window — 0.3 % of the day's growth. Per-file sums also **double-count
+hardlinks**, so the birth-time figure is an upper bound and `du` is the one that matches `df`.
+
 ### `charge_rate_max` needs a *rise*, not a plug event
 
 `collect_charging.py` scores a ramp **inside an AC segment**, measured from the charge level in
