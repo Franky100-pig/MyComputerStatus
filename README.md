@@ -276,6 +276,39 @@ empty instead of writing `0.0`, which would assert that a pack on AC at 100 % fa
 point. Blank and `0.0` are now different claims: `0.0` = measured, no net rise; blank = nothing to
 measure. Today is the first row in the CSV where this column is blank rather than a number.
 
+### The column measures the *gauge*, not the charger
+
+On 2026-11-30 the column read **73.7** — 3.5× the fastest rate in the archive — from a pack that
+went **46 → 85 % in 31 m 46 s** (one point every 31–81 s, no plateau at the top). It was not a
+fast charger. Three readings taken while the same pack was charging two hours later contradicted
+it:
+
+| Check | Reading at 78 % | What 73.7 pts/h would require |
+|---|---|---|
+| `ChargingCurrent` | **1 324 mA** at 12.4 V ≈ 16 W | ≈ 3 000 mA — 39 % of 4 078 mAh is 1 590 mAh, which 1 324 mA cannot deliver in 32 min |
+| `AppleRawCurrentCapacity` | 3 039 → 3 062 mAh in 5 m 40 s ≈ **244 mA** effective | ~50 mAh/min, i.e. 1 590 mAh over the same 32 min |
+| `AvgTimeToFull` for 7 points | **2 h 10 m = 3.2 pts/h** | 5 m 40 s |
+
+`CHARGE_RATE_MAX` differences a percentage series, and a percentage series can jump when the gauge
+re-anchors — after a long discharge the controller can lift its estimate from 46 % to 85 % in half
+an hour without moving 39 points of energy into the pack. The raw-current row is the discriminator:
+a figure expressed in percent cannot be checked against a figure expressed in mAh unless you do it,
+and when you do, the percentage is the one that is wrong.
+
+So the column's true range is now **3.2 – 73.7**, which is not a range at all: it holds a real
+charging speed on most days and a gauge correction on this one. Quote it with `ChargingCurrent`
+beside it, and prefer `AvgTimeToFull` when the question is "how long until it is full".
+
+### `batt_floor_pct` can sit 2 points above the register
+
+The floor is taken from the capacity curve, and the curve only moves while the machine is awake —
+the same limitation documented above for charging. On 2026-11-30 the lowest record was **46 %** at
+14:59:21, while `IORegistry`'s `DailyMinSoc` read **44**. The missing dip fell inside a **5.9-minute
+sleep block** (15:02–15:08), so no record was posted for it.
+
+Both numbers are right and they answer different questions: the CSV's `batt_floor_pct` is "lowest
+level the system reported while awake", and `DailyMinSoc` is "lowest level the gauge registered".
+Quote the column, and check `DailyMinSoc` before claiming a discharge never went lower.
 
 ### `ac_plugs = 0` is ambiguous — read `time_ac_h` with it
 
@@ -583,6 +616,43 @@ the machine is up, and why it started at 10:01 — twelve minutes before swap be
 not answerable from this log. 1 729 of the 1 731 parseable PIDs were distinct, so the population
 really does regenerate between episodes rather than the same processes being retried.
 
+### The reaper has two modes, and only one of them is paced
+
+2026-11-30 produced the first episode that breaks the shape described above, and it arrived in two
+clearly separated phases:
+
+| Phase | Window | Kills | Rate |
+|---|---|---|---|
+| paced | 13:44:35 → 13:45:29 | **55** | exactly 1 per second |
+| burst | 13:45:30 | 35 | 35 /s |
+| burst | 13:45:31 → 13:45:32 | 1 + 6 | — |
+| burst | 13:45:33 | 43 | 43 /s |
+| burst | 13:45:34 | **100** | **100 /s** |
+| burst | 13:45:35 → 13:45:36 | 75 + 52 (2 s) | 64 /s |
+
+**367 kills in 61 seconds**, after which the episode simply stopped. So "100 per episode, one per
+second" is not a cap on the mechanism — it is a cap on the *paced phase*. Something switches the
+reaper into a purge some time after the paced phase has run, and in that mode 100 processes can go
+in a single second.
+
+Two other things are new in that episode and change how the lines should be counted:
+
+| Reason | Count | Process age |
+|---|---|---|
+| `idle-exit` | 483 | up to 4 655 s |
+| **`jettisoned`** | **305** | **115 of them 0 s** |
+
+`jettisoned` is absent from every earlier day in this log, and the zero-second ages mean the
+processes were reaped **as they launched** — the kernel refusing to let new helpers start, not
+sweeping idle ones. It is the closest this log has come to observing a jetsam policy from the
+`memorystatus` stream without a single `.ips`.
+
+And the two-line pairing broke: the episode wrote **367 `killing_idle_process` lines and only 62
+`killing (idle)` status lines**, so `grep killing` came to **1 272** for **788** kills — a ratio of
+**1.61×**, not the 2.00× documented above. Read the rule as directional rather than exact: the
+status line is **not** written for every kill, so counting lines under-reports and counting
+`killing_idle_process` is the only authoritative figure.
+
 ### Check log retention before quoting a window
 
 Both log stores are circular and both shrink without warning. `pmset -g log` held **65.6 h** on
@@ -636,6 +706,26 @@ by the previous run's log scans (1–4 GiB a day), and on 2026-11-22 a single `s
 issued by the report itself accounted for the largest hourly block of `softwareupdated` activity
 in the whole interval (13 921 of 126 328 entries). Note the probe when its subject is the thing
 being measured.
+
+### Check the instruments, not just the data
+
+A silent collector does not fail — it just stops, and every later report computes a mean over a
+shorter window without saying so. On 2026-11-30 the RAM sampler's last row was **13:38**, seven and
+a half hours before capture, because the launchd job behind it (`local.mcs.ramsampler`) had been
+**removed from the user domain** and its plist was gone from `~/Library/LaunchAgents`. The script
+itself was intact; only the scheduler was missing, and nothing in the run reported an error. That
+day's mean covered 16.5 of 24.1 hours, and the missing stretch contained the largest purge and the
+heaviest swap activity of the day.
+
+Before quoting a mean, check the freshness of the thing that produced it:
+
+```bash
+tail -1 ~/.local/share/mcs/ram.csv                              # last row's timestamp
+launchctl print gui/$(id -u)/local.mcs.ramsampler | grep state   # "Could not find service" = dead
+```
+
+If the last row is older than ~20 minutes, say how much of the interval the mean actually covers,
+and restart the agent rather than quoting a number whose window is unknown.
 
 ## Privacy
 
