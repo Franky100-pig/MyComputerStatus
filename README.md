@@ -727,6 +727,23 @@ launchctl print gui/$(id -u)/local.mcs.ramsampler | grep state   # "Could not fi
 If the last row is older than ~20 minutes, say how much of the interval the mean actually covers,
 and restart the agent rather than quoting a number whose window is unknown.
 
+Three refinements from 2026-12-01:
+
+- **`state = not running` is not a dead interval job.** `launchctl print` on a `StartInterval`
+  agent always reports `not running` between fires. Read `runs` and `last exit code` instead —
+  both were healthy (`2` / `0`) while the CSV had stopped. The trap is the opposite of 11-30:
+  last time the service did not exist at all ("Could not find service"); this time it existed and
+  looked inactive.
+- **A blocked unified log is not an empty window.** `/usr/bin/log show` can be denied by policy,
+  returning exit **64**, zero lines, and `log: Cannot run while sandboxed` on stderr. An empty
+  window also returns zero lines with exit 0, so **the exit code and stderr must be checked**, not
+  just the line count. When the log is blocked, derived cells (`kills`, `jettisoned`,
+  `TimeAtHighSoc`, `Charging Completed`) must be **blank**, never zero.
+- **A restart resets the flow counters.** `pageins` fell from 118 456 702 to 251 362 in one
+  minute on 12-01, and the swap pool went 4 096 → 0 MB. Differencing counters across a boot gives
+  a large negative number that is **not** a memory event. Check `BOOT_EPOCH` in `collect.sh`
+  output before computing any delta.
+
 ## Privacy
 
 This repo is **public**, so everything in `daily/` is written defensively:
