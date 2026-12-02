@@ -36,6 +36,8 @@ data/du-baseline.csv     One row per day, size of the 13 trees that could explai
 scripts/collect.sh       Collects anonymous metrics as KEY=VALUE lines (no sudo needed)
 scripts/collect_charging.py
                          Derives charging behaviour from the last N hours of the power log
+scripts/charging_from_pmset.py
+                         Rebuilds a powerd-shaped dump from `pmset -g log`, for when `log show` is denied
 scripts/du_baseline.py   Records those 13 tree sizes (read-only, no sudo)
 scripts/append_csv.py    Pipes collect.sh (and optionally collect_charging.py) into history.csv
 scripts/show_names.py    LOCAL-ONLY unredacted view — never used by the daily run
@@ -55,7 +57,16 @@ bash scripts/collect.sh
 
 # Charging behaviour on its own, over an exact window
 python3 scripts/collect_charging.py --since '2026-11-16 11:14:03' --until '2026-11-17 11:38:44'
+
+# When `log show` is blocked ("Cannot run while sandboxed"), rebuild the curve from pmset
+python3 scripts/charging_from_pmset.py --since '2026-12-01 12:00:23' > /tmp/synth.txt
+python3 scripts/collect_charging.py --from-file /tmp/synth.txt \
+    --since '2026-12-01 12:00:23' --until '2026-12-02 20:12:35'
 ```
+
+**Order matters**: run `collect.sh` **before** any `log show` query. The scanner is a workload, and
+it lands in `load_1m` if you take the snapshot while it runs — see
+[Your own probes land in the numbers](#your-own-probes-land-in-the-numbers).
 
 `collect.sh` is read-only — it never changes system state. It requires no `sudo`; the one thing
 it cannot read without elevation is `powermetrics` sensor data, so thermal state is reported via
@@ -220,6 +231,15 @@ subtract from. So 2026-11-29 added the baseline instead of another paragraph:
 > total for everything it could read. The first version of `du_baseline.py` treated exit 1 as
 > failure and wrote eight blanks. Judge success by **stdout**, and treat the result as a small
 > **consistent** undercount: fine for day-over-day deltas, wrong if quoted as an exact size.
+
+> ⚠️ **The 13 paths are nested — do not add them up.** `home` contains `Library`, which contains
+> `Containers`, `Caches` and `Application Support`. Summing all thirteen counts those bytes up to
+> four times, so a "13-tree sum" is an **upper bound, not a size**, and comparing one against a `df`
+> delta is comparing a double-counted number to a single-counted one. The addable set is the **top
+> level only**: `home`, `Applications`, `/Library`, the four `/var` trees and the swap volume —
+> **180 104 → 180 176 MiB, +72 MiB** on 2026-12-02 when the naive sum read +553. Earlier reports
+> quote "13-tree sum" figures; read those as directional and use the nested rows only to attribute
+> *where* inside `home` a change happened.
 
 > ⚠️ **mtime is not creation time.** Asking "what was written today" with `find -newermt` misses
 > every file that arrived inside an archive, because extraction preserves the timestamp stored in
@@ -689,6 +709,36 @@ accounting from `sleepWake` every day instead of choosing per run. On 2026-11-28
 enough for the best cross-check in the archive — **5 of 5** blocks matching to within 0.3 s — while
 still leaving the night, 65 % of the interval, outside the store's reach.
 
+### The power log outlives the unified log
+
+Since 2026-12-01 the two stores have failed in opposite directions often enough that the *older*
+one is now the more reliable: `pmset` retained **52.6 h** on 12-02 while the unified log returned
+`Cannot run while sandboxed` for the whole interval. That inverts the usual advice.
+
+`pmset -g log` carries the charge level and the power source on **every Sleep/Wake line**
+(`Using Batt (Charge:85%)`), which is the same pair of facts `collect_charging.py` wants from
+powerd. `scripts/charging_from_pmset.py` rewrites those into the line shapes it parses, so the
+charging columns survive a blocked unified log instead of going blank:
+
+```bash
+python3 scripts/charging_from_pmset.py --since '<start>' > /tmp/synth.txt
+python3 scripts/collect_charging.py --from-file /tmp/synth.txt --since '<start>' --until '<end>'
+```
+
+Two limits, and both are stated in the script rather than left to be discovered:
+
+| Derived | How | Risk |
+|---|---|---|
+| charge level / source | read, one sample per sleep-wake boundary | sparse: a charge held flat posts nothing |
+| `Charging Completed` | **derived** — one per AC stretch whose level rose | a held charge correctly yields no session |
+| `killing_*`, `TimeAtHighSoc` | **not derivable** | stay **blank**, never zero |
+
+The sparse resolution is the one that bites. On 12-02 the derived `charge_rate_max` read **28.4**
+while the session average was **18.4** — the peak is a slope across one short sample gap inside the
+taper, not a faster charger. Whenever this fallback is used, quote the session average next to the
+peak or the column will be read as a hardware change.
+
+
 ### A boot epoch cannot drift
 
 `kern.boottime` was quoted as `1793971474` on 11-18 and `1793971475` on 11-19 and 11-26, then read
@@ -706,6 +756,16 @@ by the previous run's log scans (1–4 GiB a day), and on 2026-11-22 a single `s
 issued by the report itself accounted for the largest hourly block of `softwareupdated` activity
 in the whole interval (13 921 of 126 328 entries). Note the probe when its subject is the thing
 being measured.
+
+The sharpest case is `load_1m`. On 2026-12-01 the row recorded **30.51**, nearly 3× the previous
+archive maximum of 10.25 — a number that would have been read as a runaway process. It was
+measured while eight `log show` scans over a 26-hour window were running. Eight minutes after they
+finished the same machine read **3.88**, and the next day's properly ordered run read **2.28**.
+The load was real; the attribution was wrong, and the attribution is the whole value of the column.
+
+> **Take the snapshot first, then query.** `collect.sh` costs milliseconds; a 26-hour unified-log
+> scan costs minutes of CPU and disk. Every run in `daily/` now captures the snapshot before the
+> first `log show` call, and a `load_1m` above 8 must be explained before it is published.
 
 ### Check the instruments, not just the data
 
@@ -743,6 +803,26 @@ Three refinements from 2026-12-01:
   minute on 12-01, and the swap pool went 4 096 → 0 MB. Differencing counters across a boot gives
   a large negative number that is **not** a memory event. Check `BOOT_EPOCH` in `collect.sh`
   output before computing any delta.
+
+Four refinements from 2026-12-02:
+
+- **The sandbox is intermittent, so the verdict cannot be cached.** `log show` worked at 23:30 on
+  12-01, was blocked at noon the same day, and blocked again at 20:08 on 12-02. A run cannot
+  inherit the previous run's answer — test the instrument every time, and record the *exit code*
+  in the report so a blank cell has a provenance.
+- **A sampler gap on a sleep-heavy day is sleep, not failure.** 12-02 produced only 8 rows in
+  20.4 h, with a 4.65 h gap that looked exactly like the 11-30 outage. It was not: the machine
+  was asleep **3.67 h of those 4.65**. `launchd` does not fire a `StartInterval` job while asleep
+  and does not back-fill, so a clamshell afternoon silently thins the file. Before blaming the
+  agent, sum the `pmset` sleep blocks inside the gap.
+- **A non-time-weighted mean must be labelled.** With samples only while awake, `mem_used_gb`'s
+  mean is an **awake mean** — it over-weights exactly the hours when memory is highest. Quoting it
+  next to a 32-hour interval overstates the load; say which hours it covers.
+- **When the unified log is blocked, the jetsam `.ips` is the only direct memory evidence left.**
+  Its `memoryStatus` block carries free pages, compressor size and the largest zone at the moment
+  of pressure — measured by the kernel, not inferred by this script. On 12-02 it was
+  **25 857 free pages (404 MiB)** with a **3.65 GiB** compressor, which is why that day can still
+  say something about memory despite `kills` being blank.
 
 ## Privacy
 
