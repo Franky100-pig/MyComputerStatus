@@ -176,6 +176,82 @@ stdout before assuming the collector failed.
 > has 146 capacity samples and never enters the new branch — the `powerd` store had simply been
 > rebuilt since. Quote historical figures **from the CSV**, never from a fresh query.
 
+### `battery_pct` is a limit marker, not a measurement
+
+The 85 % charge limit does not merely cap the charge — it **caps the published percentage**. This is
+the second half of the story told in
+[`topoff_pct` can be a charge limit](#topoff_pct-can-be-a-charge-limit-not-a-full-charge): there,
+the pack is **on the adapter** and 85 % is the real level. Here the pack is **off the adapter**, the
+limit is still what gets published, and the real level walks away underneath it.
+
+On 2026-12-03 the machine left the adapter at 23:14 and ran on battery for ten hours; `pmset -g batt`
+reported **85 %** at the start and **85 %** at the capture, and every Sleep record in between
+carried `Using Batt (Charge:85%)`. The pack was not at 85 %:
+
+| Register | At capture (09:15) | Reading |
+|---|---|---|
+| `CurrentCapacity` (published) | **85** | the limit |
+| `AppleRawCurrentCapacity` | **3 201 mAh** | charge actually in the pack |
+| `AppleRawMaxCapacity` | 3 943 mAh | full-charge capacity |
+| ratio | **81.2 %** | true state of charge |
+| `StateOfCharge` | **81** | agrees with the ratio |
+| `DailyMaxSoc` | **84** | the pack's own daily max is below 85 |
+
+Three things make this a real divergence rather than a stale read: the raw pair divides to 81 % and
+the gauge's internal `StateOfCharge` says 81; the raw capacity moved **14 mAh in the four minutes
+between two reads** (≈210 mA implied, against 390 mA instantaneous), so it is being updated while
+the published number sat still; and the pack's own `DailyMaxSoc` is **84**, i.e. it never recorded
+the 85 it was showing.
+
+> ⚠️ **The decomposition of the gap is an inference.** The pack was held at the limit on AC until
+> 23:14, so it was probably at ≈3 350 mAh (85 % of 3 943) at unplug — but **no raw register was
+> read before the window closed**. 3 350 − 3 201 = 149 mAh over 10 h is **0.18 W**, the right order
+> for a sleeping M4, which is why the inference is worth making; it is still not a measurement.
+> What *is* measured is the endpoint, and it is 4 points below the published value.
+
+Consequences for the columns, all of which are silent:
+
+| Column | What it does on a limit-held day |
+|---|---|
+| `battery_pct` | reads the limit, so a whole night of drain looks like **no change** |
+| `batt_floor_pct` | inherits it — the floor read **85**, the pack was at **81** |
+| `charge_rate_max` | no rise ⇒ `0.0`, which is the "held" case below, not a slow charger |
+| `topoff_pct` | still honest: the *limit* is a real fact, it just is not a charge level |
+
+**The tell is a long flat run of `battery_pct` while `time_batt_h` climbs.** A pack cannot hold a
+level for ten hours on battery; if the column says it did, read the registers:
+
+```bash
+ioreg -r -c AppleSmartBattery | grep -E 'AppleRaw(Current|Max)Capacity|CurrentCapacity'
+```
+
+Quote `AppleRawCurrentCapacity / AppleRawMaxCapacity` beside `battery_pct` on any day the limit is
+on. On a limit-off day the two agree and the extra work is unnecessary — which is why it took a
+window that **began on the adapter and ended off it** to see the divergence at all. A field read
+only on a limit-off day cannot find it; a field read only while the pack is held shows 85 either
+way; and a field read on any single day has nothing to compare against.
+
+> ⚠️ Do not read this as a faulty gauge or a failing battery. The gauge is working: it publishes a
+> deliberate ceiling. `MaxCapacity` was still 89 % on its 28th reading, the cycle counter was
+> unchanged, and `TimeAtHighSoc` grew **76 s in three days** — a third of the machine agrees the
+> pack never came near full.
+
+#### `charge_rate_max = 0.0` with a *visible* curve
+
+The held-charge rule above says a pack sitting on the adapter posts no events, so the columns go
+blank. There is a second, narrower case: the pack is held **and the power source changes**, so the
+curve has samples and the collector emits `0.0` instead of omitting the key. 2026-12-03 is the
+example — `CURVE_SAMPLES = 2`, `topoff_pct = batt_floor_pct = 85`, `charge_rate_max = 0.0`.
+
+A zero here is correct and distinct from both neighbouring meanings:
+
+| Value | Meaning | Check |
+|---|---|---|
+| blank | not measured — no curve at all | `CURVE_SAMPLES` absent |
+| **`0.0`** | **measured, and nothing rose** | **`topoff_pct == batt_floor_pct`** |
+| `3.2` – `21.7` | an ordinary ramp | — |
+| `28.4` – `73.7` | a short-window or gauge artefact, **not** a charger | read the curve line by line |
+
 ### `disk_free_gb` is not the complement of `disk_used_gb`
 
 `disk_used_gb` is measured on `/System/Volumes/Data` (`df -k /System/Volumes/Data`), while
