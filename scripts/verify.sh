@@ -76,10 +76,24 @@ ahead=$(git rev-list --count origin/main..HEAD 2>/dev/null || echo 0)
 # ---- 4. Remote byte match ----
 if [ "$REMOTE" = "1" ] && [ -f "$R" ]; then
   local_b=$(wc -c < "$R" | tr -d ' ')
-  remote_b=$(curl -sL "https://raw.githubusercontent.com/Franky100-pig/MyComputerStatus/main/$R" -o /tmp/verify-remote.md -w '%{size_download}')
-  if [ "$local_b" = "$remote_b" ]; then ok "remote matches local ($local_b B)"; else
-    bad "remote $remote_b B vs local $local_b B"
-    echo "      (GitHub caches raw for ~30 s; re-run before assuming a push failed)"
+  # raw.githubusercontent goes through a different CDN than the API and is both cached
+  # and, on this network, sometimes unreachable (curl reports 000). Asking it first
+  # keeps the check independent of the proxy, but a transport failure must not be
+  # reported as a content mismatch - fall back to the contents API, which reads git.
+  remote_b=$(curl -sL --max-time 20 "https://raw.githubusercontent.com/Franky100-pig/MyComputerStatus/main/$R" \
+             -o /tmp/verify-remote.md -w '%{size_download}' 2>/dev/null)
+  via="raw"
+  if [ -z "$remote_b" ] || [ "$remote_b" = "0" ]; then
+    remote_b=$(gh api "repos/Franky100-pig/MyComputerStatus/contents/$R" --jq '.size' 2>/dev/null)
+    via="api"
+  fi
+  if [ -z "$remote_b" ]; then
+    echo "note  remote unreachable (neither raw nor API answered) - not counted as a failure"
+  elif [ "$local_b" = "$remote_b" ]; then
+    ok "remote matches local ($local_b B, via $via)"
+  else
+    bad "remote $remote_b B vs local $local_b B (via $via)"
+    echo "      (raw is cached ~30 s; if it was the API, the push really is short)"
   fi
 fi
 
