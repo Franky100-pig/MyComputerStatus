@@ -45,6 +45,12 @@ scripts/show_names.py    LOCAL-ONLY unredacted view — never used by the daily 
 
 ## Reproducing a run
 
+> **Running this daily?** Read [`RUNBOOK.md`](RUNBOOK.md) instead of this file — it is
+> the checklist and it is 10× smaller. One command does the whole routine collection:
+> `bash scripts/snapshot.sh` (add `--append` to also write the CSV row and the `du`
+> baseline). This section is the long way round, kept because each piece is still
+> usable on its own.
+
 ```bash
 # Print today's metrics (anonymous by design: no names, no IPs, no serials)
 bash scripts/collect.sh
