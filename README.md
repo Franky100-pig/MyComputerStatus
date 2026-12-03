@@ -749,6 +749,40 @@ And the two-line pairing broke: the episode wrote **367 `killing_idle_process` l
 status line is **not** written for every kill, so counting lines under-reports and counting
 `killing_idle_process` is the only authoritative figure.
 
+### A 1-minute sleep timer manufactures the sleep statistics
+
+Four weeks of `daily/` reports describe sleep blocks as if the machine were deciding when to nap.
+On **2026-12-03** a `pmset -g custom` check showed why it napped so often:
+
+```
+Battery Power:
+ sleep                1
+AC Power:
+ sleep                1
+```
+
+**Sixty seconds.** Any pause longer than a minute produces an `Entering Sleep state` record, so the
+block count in this log measures the *idle timer*, not user behaviour, and the median block length
+measures the **`rtc` wake cadence** that ends it (16.6 min on 12-03). The two settings describe the
+same oscillation from opposite ends:
+
+| Setting | Governs | Observable in this log |
+|---|---|---|
+| idle sleep timer (**1 min**) | when the machine **leaves** | why there are 40–190 blocks a day |
+| `rtc/SleepService` cadence (**≈16 min**) | when it **wakes** | the median block length |
+
+Two consequences for reading any sleep section here:
+
+- A "quiet night" and a "chattery night" can be the same machine — only the idle timer and the
+  rtc cadence changed.
+- A 98 %-asleep night with the lid open is not a user who left; it is one minute of inactivity
+  repeated.
+
+Read `pmset -g custom | grep -E "^ ?sleep"` **before** interpreting a block count, and record the
+value alongside the numbers the way `time_batt_h` is recorded. Without it, the same 44 blocks can be
+read three different ways — a user habit, a hardware fault, or a setting — and only one of those is
+testable from the log.
+
 ### Check log retention before quoting a window
 
 Both log stores are circular and both shrink without warning. `pmset -g log` held **65.6 h** on
