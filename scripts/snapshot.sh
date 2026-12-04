@@ -70,12 +70,18 @@ if [ -z "$SRC" ]; then
 fi
 [ -n "$NOTE" ] && echo "$NOTE"
 
-python3 scripts/snap.py --kv "$OUT" --since "$prev" --until "$NOW" --source "$SRC"
-
+# The du baseline is recorded *before* the digest on purpose: snap.py's du line
+# diffs the last two rows of data/du-baseline.csv, so appending afterwards made it
+# print the previous interval's delta again (2026-12-04: printed +404, real +2809).
 if [ "$APPEND" -eq 1 ]; then
   du_before=$(wc -l < data/du-baseline.csv 2>/dev/null || echo 0)
   python3 scripts/du_baseline.py >/dev/null 2>&1
   du_after=$(wc -l < data/du-baseline.csv 2>/dev/null || echo 0)
+fi
+
+python3 scripts/snap.py --kv "$OUT" --since "$prev" --until "$NOW" --source "$SRC"
+
+if [ "$APPEND" -eq 1 ]; then
   if [ "$du_after" -gt "$du_before" ]; then
     echo "du        baseline row added ($du_after rows)"
   else
