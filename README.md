@@ -940,6 +940,28 @@ Four refinements from 2026-12-02:
   **25 857 free pages (404 MiB)** with a **3.65 GiB** compressor, which is why that day can still
   say something about memory despite `kills` being blank.
 
+### The `du` line was one interval behind
+
+`snap.py`'s `du` line diffs the **last two rows** of `data/du-baseline.csv`. Until 12-04
+`snapshot.sh --append` recorded today's row *after* calling `snap.py`, so the line always printed
+yesterday's delta — and yesterday's delta is a number that looks entirely plausible. The only
+visible symptom is a **byte-identical repeat**: the 12-03 report quoted home `+404 MiB` /
+net `+420` (containers +255, downloads +163) and the 12-04 digest quoted the same three figures,
+because 12-04's line was still describing 12-02 → 12-03. The real 12-04 delta was **+2809 MiB**,
+2048 of it a swap file appearing for the first time in four days.
+
+Two consequences worth remembering:
+
+- The `du-jump` flag (`home > 2000`) sat behind the same bug, so the largest home growth in a week
+  raised no flag. A flag that never fires is not evidence of calm.
+- `du` and `df` are independent instruments. When `df` loses 5 GB and `du` reports 400 MiB, one of
+  them is stale — the ~11 GB gap between `df` free (147 GB) and container free space (158.9 GB)
+  is snapshots and purgeable, not a loss.
+
+Fixed by recording the baseline before the digest. To re-derive the delta for a day already
+recorded, re-run the digest against its kv file — it reads the CSV, so no re-collection is needed:
+`python3 scripts/snap.py --kv /tmp/mcs-YYYY-MM-DD.kv --since "…" --until "…" --source powerd`.
+
 ## Privacy
 
 This repo is **public**, so everything in `daily/` is written defensively:
